@@ -1,0 +1,7 @@
+psycopg2-binary
+
+# Документы (.pdf, .docx, .xlsx, .pptx) — нужны только для индексации документов
+pypdf
+python-docx
+openpyxl
+python-pptx

@@ -1,0 +1,40 @@
+# Секреты и локальная конфигурация (DSN с паролем, пути к CLI)
+config.env
+.env
+*.env.local
+
+# Логи
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# .NET / WinForms GUI
+gui/bin/
+gui/obj/
+.vs/
+*.user
+*.suo
+
+# Кэши и модели
+.cache/
+
+# Локальная база SQLite
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# IDE
+.idea/
+
+# ОС
+.DS_Store
+Thumbs.db
+desktop.ini
