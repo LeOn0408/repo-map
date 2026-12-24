@@ -862,12 +862,19 @@ def ensure_schema(c):
                     cur.execute("set lock_timeout = '10s'")
                     try:
                         cur.execute(sql)
-                        try:
-                            cur.execute("create extension if not exists pg_trgm")
-                            cur.execute("create index if not exists symbol_name_trgm"
-                                        " on repomap.symbol using gin (name gin_trgm_ops)")
-                        except Exception:
-                            pass
+                    finally:
+                        cur.execute("set lock_timeout = 0")
+                # trigram-индекс для поиска символов: на базах, созданных раньше
+                # или без прав на pg_trgm, его могло не оказаться
+                cur.execute("select to_regclass('repomap.symbol_name_trgm') is null")
+                if cur.fetchone()[0]:
+                    cur.execute("set lock_timeout = '10s'")
+                    try:
+                        cur.execute("create extension if not exists pg_trgm")
+                        cur.execute("create index if not exists symbol_name_trgm"
+                                    " on repomap.symbol using gin (name gin_trgm_ops)")
+                    except Exception as e:
+                        log("trigram-индекс не создан (поиск символов будет медленнее): %s" % e)
                     finally:
                         cur.execute("set lock_timeout = 0")
         _schema_ok["v"] = True
@@ -1085,18 +1092,61 @@ _fresh_locks = {}
 _fresh_guard = threading.Lock()
 _last_check = {}
 
+# MCP-сервер (serve) обновляет индекс в фоне: вызов отвечает сразу по текущему
+# индексу, а досинхронизация с диском идёт в отдельном потоке. Замер на проекте
+# ~100 файлов: 200 мс из 206 мс ответа уходили на эту проверку. CLI (map и т.п.)
+# по-прежнему обновляет синхронно — процесс завершится раньше фонового потока.
+BACKGROUND_REFRESH = False
+_refresh_q = None
+_refresh_pending = set()
+_refresh_thread = None
+
+
+def _fresh_lock(repo_id):
+    with _fresh_guard:
+        return _fresh_locks.setdefault(repo_id, threading.Lock())
+
+
+def _refresh_worker():
+    # Один поток на процесс: его подключение к БД (thread-local) живёт долго,
+    # а не открывается заново на каждую проверку.
+    while True:
+        repo_id, root = _refresh_q.get()
+        lock = _fresh_lock(repo_id)
+        try:
+            with lock:
+                index_repo(root, verbose=False)
+        except Exception as e:
+            log("refresh failed for %s: %s" % (root, e))
+        finally:
+            with _fresh_guard:
+                _refresh_pending.discard(repo_id)
+
 
 def ensure_fresh(repo_id, root, force=False):
     """Дешёвая инкрементальная досинхронизация с диском (не чаще TTL)."""
+    global _refresh_q, _refresh_thread
     try:
         ttl = float(os.environ.get("REPOMAP_TTL", "10"))
     except ValueError:
         ttl = 10.0
-    with _fresh_guard:
-        lock = _fresh_locks.setdefault(repo_id, threading.Lock())
     now = time.monotonic()
     if not force and now - _last_check.get(repo_id, 0.0) < ttl:
         return
+    if BACKGROUND_REFRESH and not force:
+        import queue
+        with _fresh_guard:
+            _last_check[repo_id] = now
+            if repo_id in _refresh_pending:
+                return                # уже в очереди или обновляется
+            _refresh_pending.add(repo_id)
+            if _refresh_thread is None or not _refresh_thread.is_alive():
+                _refresh_q = _refresh_q or queue.Queue()
+                _refresh_thread = threading.Thread(target=_refresh_worker, daemon=True)
+                _refresh_thread.start()
+        _refresh_q.put((repo_id, root))
+        return
+    lock = _fresh_lock(repo_id)
     if not lock.acquire(blocking=False):
         return                        # уже обновляется в другом потоке
     try:
@@ -1227,6 +1277,132 @@ def purge_missing(prefix=None):
     return [(n, r) for _, n, r in dead]
 
 
+def _index_file(cur, repo_id, root, rel, row, force, sqlite_mode):
+    """Проиндексировать один файл. row — (id, sha1, size_b, mtime, lang) из базы или None.
+    Возвращает ("added" | "updated" | "skipped" | None, число символов)."""
+    full = os.path.join(root, rel.replace("/", os.sep))
+    try:
+        st = os.stat(full)
+    except OSError:
+        return None, 0
+    ext = os.path.splitext(rel)[1].lower()
+    lang = LANG_BY_EXT.get(ext)
+    if lang is None and ext not in DOC_EXTS and st.st_size > 200_000:
+        return None, 0
+    mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+    if row and not force and row[2] == st.st_size and row[3] is not None and \
+            abs(row[3].timestamp() - st.st_mtime) < 1 and row[1]:
+        if lang and row[4] != lang:
+            cur.execute("update repomap.file set lang=%s where id=%s", (lang, row[0]))
+        return "skipped", 0
+
+    digest = sha1_of(full)
+    if row and not force and row[1] == digest and row[2] == st.st_size:
+        # содержимое то же, сменился только mtime — запоминаем новый, чтобы
+        # следующая проверка не пересчитывала sha1
+        cur.execute("update repomap.file set mtime=%s, lang=%s where id=%s",
+                    (mtime, lang or row[4], row[0]))
+        return "skipped", 0
+
+    text, n_lines, role, syms = "", None, None, []
+    doc_payload = None
+    if ext in DOC_EXTS:
+        if st.st_size <= DOC_MAX_BYTES:
+            dtext, dpages, derr = extract_doc_text(full, ext)
+            if dtext and dtext.strip():
+                body = dtext[:DOC_MAX_CHARS]
+                doc_payload = (body, dpages)
+                n_lines = body.count("\n") + 1
+                first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+                role = first[:110] or None
+            elif derr:
+                log("документ не разобран %s: %s" % (rel, derr))
+        else:
+            role = "документ больше 40 МБ"
+    elif st.st_size <= MAX_FILE_BYTES:
+        try:
+            text = read_text(full)
+            n_lines = text.count("\n") + 1
+            role = guess_role(text, rel, lang)
+            if lang:
+                syms = extract(full, lang, text)
+        except Exception as e:
+            log("parse fail %s: %s" % (rel, e))
+    else:
+        role = "большой файл, не разбирался"
+
+    if row:
+        file_id = row[0]
+        cur.execute(
+            "update repomap.file set lang=%s, size_b=%s, mtime=%s, sha1=%s, n_lines=%s, role=%s where id=%s",
+            (lang, st.st_size, mtime, digest, n_lines, role, file_id))
+        cur.execute("delete from repomap.symbol where file_id = %s", (file_id,))
+        res = "updated"
+    else:
+        cur.execute(
+            "insert into repomap.file (repo_id, path, lang, size_b, mtime, sha1, n_lines, role)"
+            " values (%s,%s,%s,%s,%s,%s,%s,%s) returning id",
+            (repo_id, rel, lang, st.st_size, mtime, digest, n_lines, role))
+        file_id = cur.fetchone()[0]
+        res = "added"
+
+    if ext in DOC_EXTS:
+        if doc_payload is not None:
+            cur.execute(
+                "insert into repomap.doc (file_id, text, pages, chars)"
+                " values (%s,%s,%s,%s)"
+                " on conflict (file_id) do update set text = excluded.text,"
+                " pages = excluded.pages, chars = excluded.chars",
+                (file_id, doc_payload[0], doc_payload[1], len(doc_payload[0])))
+        else:
+            cur.execute("delete from repomap.doc where file_id = %s", (file_id,))
+
+    if syms:
+        sym_rows = [(file_id, s["name"], s["kind"], s["parent"], s["start_l"],
+                     s["end_l"], s["signature"], s["doc"], s["is_public"]) for s in syms]
+        if sqlite_mode:
+            cur.executemany(
+                "insert into repomap.symbol"
+                " (file_id, name, kind, parent, start_l, end_l, signature, doc, is_public)"
+                " values (%s,%s,%s,%s,%s,%s,%s,%s,%s)", sym_rows)
+        else:
+            execute_values(cur,
+                "insert into repomap.symbol"
+                " (file_id, name, kind, parent, start_l, end_l, signature, doc, is_public)"
+                " values %s", sym_rows)
+    return res, len(syms)
+
+
+def refresh_file(c, repo_id, root, path):
+    """Точечная синхронная досинхронизация одного файла (outline): индекс проекта
+    обновляется в фоне, а оглавление файла, который агент только что правил,
+    должно быть актуальным сразу. Стоит один select и один stat."""
+    with c.cursor() as cur:
+        cur.execute("select path, id, sha1, size_b, mtime, lang from repomap.file"
+                    " where repo_id = %s and lower(path) = lower(%s)", (repo_id, path))
+        r = cur.fetchone()
+    if not r:
+        return False
+    rel, row = r[0], r[1:]
+    try:
+        st = os.stat(os.path.join(root.replace("/", os.sep), rel.replace("/", os.sep)))
+    except OSError:
+        return False
+    if row[2] == st.st_size and row[3] is not None and abs(row[3].timestamp() - st.st_mtime) < 1:
+        return False
+    c.autocommit = False
+    try:
+        with c.cursor() as cur:
+            res, _ = _index_file(cur, repo_id, root.replace("/", os.sep), rel, row, False, use_sqlite())
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.autocommit = True
+    return res == "updated"
+
+
 def index_repo(root, verbose=True, force=False, name=None, add_parts=None):
     """add_parts — подпапки (относительно root), которые надо добавить в частичный
     проект. Проект становится частичным при первом add_parts и дальше
@@ -1279,118 +1455,36 @@ def index_repo(root, verbose=True, force=False, name=None, add_parts=None):
             cur.execute("update repomap.repo set parts = %s where id = %s", (parts, repo_id))
     files = list_files(root, parts)
     t0 = time.time()
-    added = updated = skipped = 0
+    counts = {"added": 0, "updated": 0, "skipped": 0}
     symbols_total = 0
+    sqlite_mode = use_sqlite()
+
+    # Все строки проекта — одним запросом, до транзакции: раньше на каждый файл
+    # уходил отдельный select (сотни обращений к серверу на каждую проверку свежести),
+    # а в SQLite первый же select брал блокировку записи на весь обход диска.
+    with c.cursor() as cur:
+        cur.execute("select path, id, sha1, size_b, mtime, lang from repomap.file where repo_id = %s",
+                    (repo_id,))
+        known = {r[0]: r[1:] for r in cur.fetchall()}
 
     c.autocommit = False
     try:
         with c.cursor() as cur:
             for rel in files:
-                full = os.path.join(root, rel.replace("/", os.sep))
-                try:
-                    st = os.stat(full)
-                except OSError:
-                    continue
-                ext = os.path.splitext(rel)[1].lower()
-                lang = LANG_BY_EXT.get(ext)
-                if lang is None and ext not in DOC_EXTS and st.st_size > 200_000:
-                    continue
-                cur.execute(
-                    "select id, sha1, size_b, mtime, lang from repomap.file where repo_id = %s and path = %s",
-                    (repo_id, rel))
-                row = cur.fetchone()
-                mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
-                if row and not force and row[2] == st.st_size and row[3] is not None and \
-                        abs(row[3].timestamp() - st.st_mtime) < 1 and row[1]:
-                    if lang and row[4] != lang:
-                        cur.execute("update repomap.file set lang=%s where id=%s", (lang, row[0]))
-                    skipped += 1
-                    continue
-
-                digest = sha1_of(full)
-                if row and not force and row[1] == digest and row[2] == st.st_size:
-                    if lang and row[4] != lang:
-                        cur.execute("update repomap.file set lang=%s where id=%s", (lang, row[0]))
-                    skipped += 1
-                    continue
-
-                text, n_lines, role, syms = "", None, None, []
-                doc_payload = None
-                if ext in DOC_EXTS:
-                    if st.st_size <= DOC_MAX_BYTES:
-                        dtext, dpages, derr = extract_doc_text(full, ext)
-                        if dtext and dtext.strip():
-                            body = dtext[:DOC_MAX_CHARS]
-                            doc_payload = (body, dpages)
-                            n_lines = body.count("\n") + 1
-                            first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
-                            role = first[:110] or None
-                        elif derr:
-                            log("документ не разобран %s: %s" % (rel, derr))
-                    else:
-                        role = "документ больше 40 МБ"
-                elif st.st_size <= MAX_FILE_BYTES:
-                    try:
-                        text = read_text(full)
-                        n_lines = text.count("\n") + 1
-                        role = guess_role(text, rel, lang)
-                        if lang:
-                            syms = extract(full, lang, text)
-                    except Exception as e:
-                        log("parse fail %s: %s" % (rel, e))
-                else:
-                    role = "большой файл, не разбирался"
-
-                if row:
-                    file_id = row[0]
-                    cur.execute(
-                        "update repomap.file set lang=%s, size_b=%s, mtime=%s, sha1=%s, n_lines=%s, role=%s where id=%s",
-                        (lang, st.st_size, mtime, digest, n_lines, role, file_id))
-                    cur.execute("delete from repomap.symbol where file_id = %s", (file_id,))
-                    updated += 1
-                else:
-                    cur.execute(
-                        "insert into repomap.file (repo_id, path, lang, size_b, mtime, sha1, n_lines, role)"
-                        " values (%s,%s,%s,%s,%s,%s,%s,%s) returning id",
-                        (repo_id, rel, lang, st.st_size, mtime, digest, n_lines, role))
-                    file_id = cur.fetchone()[0]
-                    added += 1
-
-                if ext in DOC_EXTS:
-                    if doc_payload is not None:
-                        cur.execute(
-                            "insert into repomap.doc (file_id, text, pages, chars)"
-                            " values (%s,%s,%s,%s)"
-                            " on conflict (file_id) do update set text = excluded.text,"
-                            " pages = excluded.pages, chars = excluded.chars",
-                            (file_id, doc_payload[0], doc_payload[1], len(doc_payload[0])))
-                    else:
-                        cur.execute("delete from repomap.doc where file_id = %s", (file_id,))
-
-                if syms:
-                    sym_rows = [(file_id, s["name"], s["kind"], s["parent"], s["start_l"],
-                                 s["end_l"], s["signature"], s["doc"], s["is_public"]) for s in syms]
-                    if use_sqlite():
-                        cur.executemany(
-                            "insert into repomap.symbol"
-                            " (file_id, name, kind, parent, start_l, end_l, signature, doc, is_public)"
-                            " values (%s,%s,%s,%s,%s,%s,%s,%s,%s)", sym_rows)
-                    else:
-                        execute_values(cur,
-                            "insert into repomap.symbol"
-                            " (file_id, name, kind, parent, start_l, end_l, signature, doc, is_public)"
-                            " values %s", sym_rows)
-                    symbols_total += len(syms)
+                res, nsyms = _index_file(cur, repo_id, root, rel, known.get(rel), force, sqlite_mode)
+                if res:
+                    counts[res] += 1
+                symbols_total += nsyms
 
             if files or parts is not None:
-                if use_sqlite():
-                    cur.execute(
-                        "delete from repomap.file where repo_id = %s"
-                        " and path not in (select value from json_each(%s))",
-                        (repo_id, json.dumps(list(files), ensure_ascii=False)))
-                else:
-                    cur.execute("delete from repomap.file where repo_id = %s and path <> all(%s)",
-                                (repo_id, list(files)))
+                present = set(files)
+                dead = [v[0] for p, v in known.items() if p not in present]
+                if dead:
+                    if sqlite_mode:
+                        cur.execute("delete from repomap.file where id in (select value from json_each(%s))",
+                                    (json.dumps(dead),))
+                    else:
+                        cur.execute("delete from repomap.file where id = any(%s)", (dead,))
             cur.execute("update repomap.repo set indexed_at = now() where id = %s", (repo_id,))
         c.commit()
     except Exception:
@@ -1400,6 +1494,7 @@ def index_repo(root, verbose=True, force=False, name=None, add_parts=None):
         c.autocommit = True
 
     dt = time.time() - t0
+    added, updated, skipped = counts["added"], counts["updated"], counts["skipped"]
     if verbose:
         log("index %s: +%d ~%d =%d, %d символов, %.1f c"
             % (repo_name, added, updated, skipped, symbols_total, dt))
@@ -1593,6 +1688,10 @@ def tool_outline(args):
     repo_id, name, root = r
     ensure_fresh(repo_id, root)
     p = _rel_in_repo(root, path)
+    try:
+        refresh_file(c, repo_id, root, p)
+    except Exception as e:
+        log("refresh_file failed for %s: %s" % (p, e))
     with c.cursor() as cur:
         cur.execute(
             "select id, path, n_lines, role, lang, sha1 from repomap.file"
@@ -1686,7 +1785,10 @@ def tool_find_symbol(args):
     sql = ("select r.name, f.path, s.name, s.kind, s.start_l, s.end_l, s.signature, s.doc"
            " from repomap.symbol s join repomap.file f on f.id = s.file_id"
            " join repomap.repo r on r.id = f.repo_id"
-           " where lower(s.name) like lower(%s)")
+           # Postgres: ilike по name идёт через trigram-индекс symbol_name_trgm
+           # (замер: 1–2 мс против ~100 мс у lower(name) like — полный перебор).
+           # В SQLite ilike нет, там lower() — своя функция с поддержкой кириллицы.
+           + (" where lower(s.name) like lower(%s)" if use_sqlite() else " where s.name ilike %s"))
     params = ["%" + q + "%"]
     if repo_id:
         sql += " and r.id = %s"
@@ -1901,6 +2003,8 @@ def background_index(root):
 
 
 def serve():
+    global BACKGROUND_REFRESH
+    BACKGROUND_REFRESH = os.environ.get("REPOMAP_BG_REFRESH", "1") != "0"
     root = os.environ.get("REPOMAP_ROOT") or os.getcwd()
     log("serve: cwd=%s db=%s" % (root, backend_desc()))
     background_index(root)

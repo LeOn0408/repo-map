@@ -874,14 +874,17 @@ internal sealed class MainForm : Form
         try
         {
             await using var c = await Db.OpenAsync();
+            // Postgres: ilike идёт через trigram-индекс symbol_name_trgm,
+            // lower(name) like — полный перебор таблицы. В SQLite ilike нет.
+            var match = Config.UseSqlite ? "lower(s.name) like lower(@q)" : "s.name ilike @q";
             await using var cmd = Db.Command(c,
-                """
+                $"""
                 select r.name, f.path, s.name, s.kind, s.start_l, coalesce(s.end_l, s.start_l),
                        coalesce(s.signature,'')
                 from repomap.symbol s
                 join repomap.file f on f.id = s.file_id
                 join repomap.repo r on r.id = f.repo_id
-                where lower(s.name) like lower(@q)
+                where {match}
                 order by (lower(s.name) = lower(@exact)) desc, length(s.name), r.name, f.path, s.start_l
                 limit 300
                 """, ("q", "%" + q + "%"), ("exact", q));
